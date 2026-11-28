@@ -174,15 +174,61 @@ def delete_metadata_db_entry(db_file: str, title: str):
         cur.execute("DELETE FROM sample_metadata WHERE title = ?", (title,))
 
 
+def _first_non_empty(values, default=None):
+    """First non-empty entry of a CrossRef list field. These fields can be missing, null or an empty list."""
+    return next((value for value in values or [] if value), default)
+
+
+def _crossref_journal(message: dict) -> str:
+    """
+    Name of the journal a CrossRef work appeared in.
+
+    Journal articles carry it in "container-title". Preprints (type "posted-content") have an empty
+    "container-title"; CrossRef names the preprint server under "institution" (e.g. bioRxiv), and the
+    publisher is used when that is missing too.
+    """
+    journal = _first_non_empty(message.get("container-title"))
+    if journal:
+        return journal
+    if message.get("type") == "posted-content":
+        institutions = [institution.get("name") for institution in message.get("institution") or []]
+        return _first_non_empty(institutions) or message.get("publisher") or "Unknown Journal"
+    return "Unknown Journal"
+
+
+def _crossref_date(message: dict) -> str:
+    """Publication date as "YYYY-M-D" (as many parts as CrossRef has), from the first date field that is set."""
+    for field in ("issued", "published", "posted"):
+        date_parts = _first_non_empty((message.get(field) or {}).get("date-parts")) or []
+        date_parts = [part for part in date_parts if part is not None]
+        if date_parts:
+            return "-".join(map(str, date_parts))
+    return "Unknown Date"
+
+
+def _crossref_authors(message: dict) -> list:
+    """Author names as "Given Family". Group authors only have a "name"."""
+    names = []
+    for author in message.get("author") or []:
+        name = f"{author.get('given', '')} {author.get('family', '')}".strip() or author.get("name", "")
+        if name:
+            names.append(name)
+    return names
+
+
 def get_doi_metadata(doi_input):
     """
     Fetch metadata (date, authors, title, journal name) for a given DOI or DOI URL using CrossRef API.
+
+    Works for journal articles and for preprints. For a preprint the journal name is the preprint
+    server (e.g. "bioRxiv").
 
     Args:
         doi_input (str): The DOI or DOI URL of the article.
 
     Returns:
-        dict: A dictionary containing the publication date, authors, title, and journal name.
+        dict: A dictionary containing the publication date, authors, title, and journal name,
+        or {"error": <message>} when the DOI is malformed or the lookup fails.
     """
     # Extract DOI from a URL if necessary
     doi_pattern = r"10\.\d{4,9}/[-._;()/:A-Za-z0-9]+"
@@ -199,21 +245,11 @@ def get_doi_metadata(doi_input):
 
         message = data.get("message", {})
 
-        # Extract metadata
-        title = message.get("title", ["Unknown Title"])[0]
-        journal = message.get("container-title", ["Unknown Journal"])[0]
-        date_parts = message.get("issued", {}).get("date-parts", [[None]])
-        publication_date = "-".join(map(str, date_parts[0])) if date_parts[0] else "Unknown Date"
-
-        # Extract authors
-        authors = message.get("author", [])
-        author_list = [f"{author.get('given', '')} {author.get('family', '')}".strip() for author in authors]
-
         return {
-            "publication_title": title,
-            "publication_journal": journal,
-            "publication_date": publication_date,
-            "publication_authors": author_list,
+            "publication_title": _first_non_empty(message.get("title"), "Unknown Title"),
+            "publication_journal": _crossref_journal(message),
+            "publication_date": _crossref_date(message),
+            "publication_authors": _crossref_authors(message),
         }
 
     except Exception as e:
